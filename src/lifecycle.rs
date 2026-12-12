@@ -225,12 +225,20 @@ impl Drop for KillOnCloseJob {
 /// goroutine that logs blocks in write(2), jobs never finish and `job/stop` is ignored.
 fn forward_output(stream: impl AsyncRead + Unpin + Send + 'static) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stream).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stream);
+        let mut buf = Vec::new();
+        // Bytes, not `lines()`: a non-UTF-8 line must not end the drain. Stop only at EOF or an I/O error.
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = String::from_utf8_lossy(&buf);
             if line.contains("ERROR") {
-                warn!(target: "rclone", "{line}");
+                warn!(target: "rclone", "{}", line.trim_end());
             } else {
-                debug!(target: "rclone", "{line}");
+                debug!(target: "rclone", "{}", line.trim_end());
             }
         }
     });

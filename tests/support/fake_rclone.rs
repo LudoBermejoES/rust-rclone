@@ -8,6 +8,7 @@ fn main() {
     let config = args.iter().position(|a| a == "--config").map(|i| args[i + 1].clone()).unwrap();
     let line = format!("{}\n", "NOTICE: retrying after a transient error ".repeat(2));
     let mut err = std::io::stderr();
+    err.write_all(b"NOTICE: not utf-8 \xff\xfe\n").unwrap();
     for _ in 0..25_000 {
         err.write_all(line.as_bytes()).unwrap();
     }
