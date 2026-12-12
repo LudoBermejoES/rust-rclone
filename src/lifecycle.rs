@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::config::EngineConfig;
 use crate::error::{Error, Result};
@@ -220,6 +221,21 @@ impl Drop for KillOnCloseJob {
     }
 }
 
+/// Read rcd's output for as long as it runs. The pipes are ours; once one fills, every rclone
+/// goroutine that logs blocks in write(2), jobs never finish and `job/stop` is ignored.
+fn forward_output(stream: impl AsyncRead + Unpin + Send + 'static) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stream).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("ERROR") {
+                warn!(target: "rclone", "{line}");
+            } else {
+                debug!(target: "rclone", "{line}");
+            }
+        }
+    });
+}
+
 pub(crate) struct DaemonProcess {
     child: Arc<Mutex<Option<Child>>>,
     pub port: u16,
@@ -256,7 +272,13 @@ impl DaemonProcess {
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
 
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
+        if let Some(out) = child.stdout.take() {
+            forward_output(out);
+        }
+        if let Some(err) = child.stderr.take() {
+            forward_output(err);
+        }
 
         #[cfg(windows)]
         let job = {

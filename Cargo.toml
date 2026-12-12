@@ -27,3 +27,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 which = "7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde_json = "1"
+
+# Test double for tests/output_drain.rs: a "rclone" that logs a lot to stderr.
+[[bin]]
+name = "fake-rclone"
+path = "tests/fake_rclone.rs"
+test = false
