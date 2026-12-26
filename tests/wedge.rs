@@ -26,11 +26,9 @@ async fn a_chatty_job_finishes_with_rcd_output_drained() {
     std::fs::write(tmp.path().join("version.json"), r#"{"rclone_version":"test","sha256":""}"#).unwrap();
     let engine = RcloneEngine::new(EngineConfig::new(tmp.path(), "test", "https://unused", ""));
     engine.start().await.expect("start");
-    let port = engine.bound_port().unwrap();
-
-    let http = reqwest::Client::new();
-    let r = http
-        .post(format!("http://127.0.0.1:{port}/options/set"))
+    let r = engine
+        .rc()
+        .request("options/set")
         .json(&serde_json::json!({"main": {"LogLevel": "DEBUG"}}))
         .send()
         .await

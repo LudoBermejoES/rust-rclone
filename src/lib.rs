@@ -74,7 +74,7 @@ pub use state::EngineState;
 
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use lifecycle::{DaemonProcess, wait_for_ready};
 use state::SharedState;
@@ -131,6 +131,24 @@ impl RcloneEngine {
         provision::is_installed(&self.config.read().unwrap())
     }
 
+    /// `true` if some version is downloaded, the pinned one or an earlier one.
+    pub fn has_binary(&self) -> bool {
+        provision::installed_version(&self.config.read().unwrap()).is_some()
+    }
+
+    /// Start the daemon, first replacing an rclone that is not the pinned version.
+    ///
+    /// When the new one cannot be downloaded, the one already there is started:
+    /// being offline, or a download blocked by a firewall, must not stop sync.
+    /// Never downloads for a host that has no rclone at all.
+    pub async fn update_and_start(&self, on_progress: impl Fn(EngineState) + Send + 'static) -> Result<()> {
+        if self.has_binary() && !self.is_installed()
+            && let Err(e) = self.provision(on_progress).await {
+                warn!("rclone was not updated, starting the version already installed: {e}");
+            }
+        self.start().await
+    }
+
     /// `true` if the daemon is running and accepting rc requests.
     pub fn is_ready(&self) -> bool {
         self.state.get() == EngineState::Ready
@@ -160,7 +178,7 @@ impl RcloneEngine {
 
     /// Spawn `rclone rcd` and wait until the health-check passes.
     pub async fn start(&self) -> Result<()> {
-        if !self.is_installed() {
+        if !self.has_binary() {
             return Err(Error::Provision("call provision() before start()".into()));
         }
 
@@ -181,11 +199,12 @@ impl RcloneEngine {
         };
 
         let port = daemon.port;
+        let rc = daemon.rc();
         let mut guard = self.daemon.lock().await;
         *guard = Some(daemon);
         drop(guard);
 
-        match wait_for_ready(port, cfg.startup_timeout, &self.state).await {
+        match wait_for_ready(&rc, cfg.startup_timeout, &self.state).await {
             Ok(()) => {
                 info!("rclone engine ready on port {port}");
                 Ok(())
@@ -214,11 +233,11 @@ impl RcloneEngine {
     ///
     /// Panics if the daemon is not started (check `is_ready()` first).
     pub fn rc(&self) -> RcClient {
-        let port = match self.bound_port() {
-            Some(p) => p,
+        let daemon = self.daemon.try_lock().ok();
+        match daemon.as_ref().and_then(|g| g.as_ref()) {
+            Some(d) => d.rc(),
             None => panic!("rclone daemon not started; call start() first"),
-        };
-        RcClient::new(port)
+        }
     }
 
     /// Returns the loopback port the daemon is bound to, or `None` if not running.

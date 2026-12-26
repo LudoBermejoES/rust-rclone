@@ -8,6 +8,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+use crate::client::{RcClient, RC_USER};
 use crate::config::EngineConfig;
 use crate::error::{Error, Result};
 use crate::state::{EngineState, SharedState};
@@ -244,9 +245,16 @@ fn forward_output(stream: impl AsyncRead + Unpin + Send + 'static) {
     });
 }
 
+fn new_password() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+    Ok(hex::encode(bytes))
+}
+
 pub(crate) struct DaemonProcess {
     child: Arc<Mutex<Option<Child>>>,
     pub port: u16,
+    password: String,
     pid_file: PathBuf,
     /// Held for the daemon's lifetime; dropping it (or the host dying) ends the daemon.
     #[cfg(windows)]
@@ -259,6 +267,7 @@ impl DaemonProcess {
         let port = acquire_free_port()?;
         let bin = cfg.binary_path();
         let config_path = cfg.config_path();
+        let password = new_password()?;
 
         info!("Spawning rclone rcd on 127.0.0.1:{port}");
 
@@ -268,10 +277,12 @@ impl DaemonProcess {
                 "rcd",
                 "--rc-addr",
                 &format!("127.0.0.1:{port}"),
-                "--rc-no-auth",
                 "--config",
                 &config_path.to_string_lossy(),
             ])
+            // Not as arguments: every user of the machine can read those.
+            .env("RCLONE_RC_USER", RC_USER)
+            .env("RCLONE_RC_PASS", &password)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -303,10 +314,16 @@ impl DaemonProcess {
         Ok(Self {
             child: Arc::new(Mutex::new(Some(child))),
             port,
+            password,
             pid_file,
             #[cfg(windows)]
             _job: job,
         })
+    }
+
+    /// A client for this daemon.
+    pub fn rc(&self) -> RcClient {
+        RcClient::new(self.port, &self.password)
     }
 
     /// Kill the rcd process. Sends `core/quit` first for a clean shutdown.
@@ -314,9 +331,9 @@ impl DaemonProcess {
         let mut guard = self.child.lock().await;
         if let Some(mut child) = guard.take() {
             info!("Stopping rclone rcd (port {})", self.port);
-            let client = reqwest::Client::new();
-            let _ = client
-                .post(format!("http://127.0.0.1:{}/core/quit", self.port))
+            let _ = self
+                .rc()
+                .request("core/quit")
                 .timeout(Duration::from_secs(3))
                 .send()
                 .await;
@@ -329,8 +346,7 @@ impl DaemonProcess {
 }
 
 /// Poll `GET /rc/noop` until the daemon responds or the timeout elapses.
-pub async fn wait_for_ready(port: u16, timeout: Duration, state: &SharedState) -> Result<()> {
-    let client = reqwest::Client::new();
+pub async fn wait_for_ready(rc: &RcClient, timeout: Duration, state: &SharedState) -> Result<()> {
     let deadline = Instant::now() + timeout;
 
     state.set(EngineState::Starting);
@@ -339,14 +355,13 @@ pub async fn wait_for_ready(port: u16, timeout: Duration, state: &SharedState) -
         if Instant::now() >= deadline {
             return Err(Error::StartupTimeout { seconds: timeout.as_secs() });
         }
-        match client
-            .post(format!("http://127.0.0.1:{port}/rc/noop"))
+        match rc
+            .request("rc/noop")
             .timeout(Duration::from_secs(2))
             .send()
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                info!("rclone rcd ready on port {port}");
                 state.set(EngineState::Ready);
                 return Ok(());
             }

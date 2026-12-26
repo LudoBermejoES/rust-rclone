@@ -36,13 +36,17 @@ fn data_dir_with_rclone(dir: &Path) -> Option<EngineConfig> {
     Some(EngineConfig::new(dir, "test", "https://unused", ""))
 }
 
-async fn goroutines(port: u16) -> usize {
-    let text = reqwest::get(format!("http://127.0.0.1:{port}/debug/pprof/goroutine?debug=1"))
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+/// rclone's debug pages answer only to GET.
+async fn debug_page(rc: &RcClient, page: &str) -> String {
+    let mut req = rc.request(&format!("debug/pprof/{page}")).build().unwrap();
+    *req.method_mut() = reqwest::Method::GET;
+    let resp = reqwest::Client::new().execute(req).await.unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    resp.text().await.unwrap()
+}
+
+async fn goroutines(rc: &RcClient) -> usize {
+    let text = debug_page(rc, "goroutine?debug=1").await;
     let total = text.lines().next().and_then(|l| l.rsplit(' ').next()).unwrap();
     total.parse().unwrap()
 }
@@ -73,7 +77,7 @@ async fn repeated_syncs_leave_nothing_running() {
     };
     let engine = RcloneEngine::new(cfg);
     engine.start().await.expect("start");
-    let (rc, port) = (engine.rc(), engine.bound_port().unwrap());
+    let rc = engine.rc();
     let (a, b, work) =
         (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     for i in 0..5 {
@@ -83,7 +87,7 @@ async fn repeated_syncs_leave_nothing_running() {
 
     assert!(bisync(&rc, a.path(), b.path(), work.path(), true).await.is_ok());
     rc.copy_file(&from, "0.md", &to, "layout.json").await.unwrap();
-    let before = goroutines(port).await;
+    let before = goroutines(&rc).await;
 
     for i in 0..20 {
         // Every other run has nothing to transfer: that kind leaves a ticker too.
@@ -96,7 +100,7 @@ async fn repeated_syncs_leave_nothing_running() {
         // A file that is not there, as when a remote has no layout yet.
         let _ = rc.copy_file(&from, "missing.json", &to, "missing.json").await;
     }
-    let after = goroutines(port).await;
+    let after = goroutines(&rc).await;
     let _ = engine.stop().await;
     // Idle HTTP connections come and go; one leaked goroutine per run is 20.
     assert!(after <= before + 8, "goroutines went from {before} to {after} in 20 syncs");
@@ -115,7 +119,7 @@ async fn an_earlier_error_does_not_block_deletions() {
     };
     let engine = RcloneEngine::new(cfg);
     engine.start().await.expect("start");
-    let (rc, port) = (engine.rc(), engine.bound_port().unwrap());
+    let rc = engine.rc();
     let (a, b, work) =
         (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     for i in 0..5 {
@@ -130,10 +134,7 @@ async fn an_earlier_error_does_not_block_deletions() {
     std::fs::write(&locked, "unreadable").unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
     let group = format!("corylus/bisync/{}", a.path().to_string_lossy());
-    let http = reqwest::Client::new();
-    let post = |cmd: &str, body: serde_json::Value| {
-        http.post(format!("http://127.0.0.1:{port}/{cmd}")).json(&body).send()
-    };
+    let post = |cmd: &str, body: serde_json::Value| rc.request(cmd).json(&body).send();
     let copy = serde_json::json!({
         "srcFs": other.path(), "srcRemote": "locked.md",
         "dstFs": other.path(), "dstRemote": "copy.md", "_group": group,

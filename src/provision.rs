@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -17,20 +18,18 @@ struct VersionJson {
     sha256: String,
 }
 
+/// The version of the binary that is there, whichever it is.
+pub fn installed_version(cfg: &EngineConfig) -> Option<String> {
+    if !cfg.binary_path().exists() {
+        return None;
+    }
+    let content = std::fs::read_to_string(cfg.data_dir.join(VERSION_FILE)).ok()?;
+    serde_json::from_str::<VersionJson>(&content).ok().map(|v| v.rclone_version)
+}
+
 /// Returns `true` if the binary exists and matches the configured version.
 pub fn is_installed(cfg: &EngineConfig) -> bool {
-    let bin = cfg.binary_path();
-    if !bin.exists() {
-        return false;
-    }
-    let version_file = cfg.data_dir.join(VERSION_FILE);
-    let Ok(content) = std::fs::read_to_string(&version_file) else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<VersionJson>(&content) else {
-        return false;
-    };
-    v.rclone_version == cfg.rclone_version
+    installed_version(cfg).is_some_and(|v| v == cfg.rclone_version)
 }
 
 /// Download, verify, and place the rclone binary atomically.
@@ -59,7 +58,10 @@ pub async fn provision(
         cfg.rclone_version, cfg.asset.url
     );
 
-    download_file(&cfg.asset.url, &part_path, state, on_progress).await?;
+    if let Err(e) = download_file(&cfg.asset.url, &part_path, state, on_progress).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(e);
+    }
 
     // Verify checksum
     if !cfg.asset.sha256.is_empty() {
@@ -78,16 +80,28 @@ pub async fn provision(
 
     // The rclone release for macOS/Linux is a zip with a single binary inside.
     // For Windows it is also a zip. Extract the binary then place it atomically.
-    extract_binary(&part_path, &final_bin).await?;
+    //
+    // Next to it first, then renamed over it: macOS kills a program whose file
+    // was rewritten in place, and a failure half way must leave the old one.
+    let new_bin = bin_dir.join("rclone.new");
+    let extracted = extract_binary(&part_path, &new_bin).await;
     let _ = tokio::fs::remove_file(&part_path).await;
+    if let Err(e) = extracted {
+        let _ = tokio::fs::remove_file(&new_bin).await;
+        return Err(e);
+    }
 
     // Mark executable on Unix
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&final_bin)?.permissions();
+        let mut perms = std::fs::metadata(&new_bin)?.permissions();
         perms.set_mode(perms.mode() | 0o111);
-        std::fs::set_permissions(&final_bin, perms)?;
+        std::fs::set_permissions(&new_bin, perms)?;
+    }
+    if let Err(e) = tokio::fs::rename(&new_bin, &final_bin).await {
+        let _ = tokio::fs::remove_file(&new_bin).await;
+        return Err(e.into());
     }
 
     // Write version marker
@@ -111,7 +125,11 @@ async fn download_file(
     state: &SharedState,
     on_progress: &impl Fn(EngineState),
 ) -> Result<()> {
-    let client = reqwest::Client::new();
+    // A stalled download has to fail: the host starts sync only after it.
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()?;
     let response = client.get(url).send().await?.error_for_status()?;
     let total = response.content_length();
 

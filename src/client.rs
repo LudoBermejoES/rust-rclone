@@ -5,9 +5,13 @@ use tracing::{debug, warn};
 
 use crate::error::{Error, Result};
 
+/// The user name rcd is started with; the password is new on every start.
+pub(crate) const RC_USER: &str = "corylus";
+
 /// Typed rc HTTP client.
 pub struct RcClient {
     port: u16,
+    password: String,
     http: reqwest::Client,
 }
 
@@ -225,9 +229,10 @@ pub struct ConfigQuestion {
 }
 
 impl RcClient {
-    pub fn new(port: u16) -> Self {
+    pub fn new(port: u16, password: impl Into<String>) -> Self {
         Self {
             port,
+            password: password.into(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
@@ -239,12 +244,17 @@ impl RcClient {
         format!("http://127.0.0.1:{}/{path}", self.port)
     }
 
+    /// An authenticated POST to any rc path.
+    pub fn request(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http.post(self.url(path)).basic_auth(RC_USER, Some(&self.password))
+    }
+
     async fn post_json<B: Serialize, R: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
         body: &B,
     ) -> Result<R> {
-        let resp = self.http.post(self.url(path)).json(body).send().await?;
+        let resp = self.request(path).json(body).send().await?;
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(Error::Rc(format!("rc/{path} HTTP error: {text}")));
