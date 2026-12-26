@@ -24,6 +24,9 @@ pub struct JobStatus {
     pub finished: bool,
     pub success: bool,
     pub error: String,
+    /// The stats group the job reports under: `job/<id>` unless one was asked for.
+    #[serde(default)]
+    pub group: String,
     /// Present for bisync jobs — contains human-readable conflict/progress lines.
     pub output: Option<BisyncOutput>,
 }
@@ -185,6 +188,8 @@ struct BisyncParams<'a> {
     // unaffected; only an abandoned lock ages out.
     #[serde(rename = "maxLock", skip_serializing_if = "Option::is_none")]
     max_lock: Option<&'a str>,
+    #[serde(rename = "_group", skip_serializing_if = "Option::is_none")]
+    group: Option<&'a str>,
     #[serde(rename = "_async")]
     r#async: bool,
     #[serde(rename = "_filter", skip_serializing_if = "RcFilter::is_empty")]
@@ -294,6 +299,7 @@ impl RcClient {
         workdir: Option<&str>,
         max_lock: Option<&str>,
     ) -> Result<u64> {
+        let group = self.clean_group(format!("corylus/bisync/{path1}")).await;
         let params = BisyncParams {
             path1,
             path2,
@@ -305,6 +311,7 @@ impl RcClient {
             max_delete_percent: max_delete,
             workdir,
             max_lock,
+            group: group.as_deref(),
             r#async: true,
             filter: RcFilter::from_lines(&filters),
         };
@@ -371,19 +378,50 @@ impl RcClient {
         // went through it. Doing it in one place beats asking every emit site
         // to remember.
         status.error = strip_ansi(&status.error);
+        // rclone never cancels the context of a job that ended by itself, and a
+        // goroutine per directory walk waits on it for as long as rcd lives.
+        if status.finished
+            && let Err(e) = self.job_stop(jobid).await {
+                debug!("could not release finished job {jobid}: {e}");
+            }
         Ok(status)
     }
 
-    /// Fetch transfer-progress stats for a job's stats group (`job/<jobid>`), as
-    /// reported by `core/stats`. Large transfers (e.g. multi-GB backup archives)
-    /// can run for minutes with no other observable progress — this lets a caller
+    /// Empty the stats group a run is about to use, and return it.
+    ///
+    /// rclone starts a ticker per stats group and never stops it when the group
+    /// is dropped, so runs of the same project share one group. It must be
+    /// emptied first: rclone skips deletions while its stats hold an error, and
+    /// one failed run would block them in every later one. `None` when it could
+    /// not be emptied: the run then gets a group of its own.
+    ///
+    /// Only for runs that never overlap within the same group.
+    async fn clean_group(&self, group: String) -> Option<String> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            group: &'a str,
+        }
+        match self.post_json::<_, serde_json::Value>("core/stats-reset", &Req { group: &group }).await {
+            Ok(_) => Some(group),
+            // The first run: there is nothing to empty yet.
+            Err(Error::Rc(e)) if e.contains("not found") => Some(group),
+            Err(e) => {
+                warn!("could not reset rclone's stats group {group}: {e}");
+                None
+            }
+        }
+    }
+
+    /// Fetch transfer-progress stats for a job's stats group, as reported by `core/stats`.
+    /// Large transfers (e.g. multi-GB backup archives) can run for minutes with no other observable progress — this lets a caller
     /// report bytes/percentage/ETA instead of a static "in progress" indicator.
     pub async fn job_stats(&self, jobid: u64) -> Result<JobStats> {
         #[derive(Serialize)]
         struct Req {
             group: String,
         }
-        self.post_json("core/stats", &Req { group: format!("job/{jobid}") }).await
+        let group = self.job_status(jobid).await?.group;
+        self.post_json("core/stats", &Req { group }).await
     }
 
     // ─── config / remote management ──────────────────────────────────────────
@@ -551,11 +589,15 @@ impl RcClient {
             src_remote: &'a str,
             dst_fs: &'a str,
             dst_remote: &'a str,
+            // One group for every call: see `clean_group`. A single-file copy
+            // does not read earlier errors, so it needs no emptying.
+            #[serde(rename = "_group")]
+            group: &'a str,
         }
         let _: serde_json::Value = self
             .post_json(
                 "operations/copyfile",
-                &Req { src_fs, src_remote, dst_fs, dst_remote },
+                &Req { src_fs, src_remote, dst_fs, dst_remote, group: "corylus/copyfile" },
             )
             .await?;
         Ok(())
@@ -789,6 +831,7 @@ mod tests {
             max_delete_percent: Some(50),
             workdir: None,
             max_lock: Some("15m"),
+            group: None,
             r#async: true,
             filter: RcFilter::default(),
         };
@@ -816,6 +859,7 @@ mod tests {
             max_delete_percent: None,
             workdir: None,
             max_lock: None,
+            group: None,
             r#async: true,
             filter: RcFilter::default(),
         };
@@ -829,6 +873,7 @@ mod tests {
     #[test]
     fn stale_lock_path_is_extracted_from_the_refusal() {
         let status = JobStatus {
+            group: String::new(),
             id: 1,
             finished: true,
             success: false,
@@ -845,6 +890,7 @@ mod tests {
     #[test]
     fn stale_lock_path_survives_the_quoting_rclone_uses_in_its_tip() {
         let status = JobStatus {
+            group: String::new(),
             id: 1,
             finished: true,
             success: false,
@@ -876,6 +922,7 @@ mod tests {
             "",
         ] {
             let status = JobStatus {
+                group: String::new(),
                 id: 1,
                 finished: true,
                 success: false,
@@ -1021,6 +1068,7 @@ mod tests {
     #[test]
     fn job_status_is_safety_abort() {
         let status = JobStatus {
+            group: String::new(),
             id: 1,
             finished: true,
             success: false,
@@ -1048,6 +1096,7 @@ mod tests {
             max_delete_percent: None,
             workdir: None,
             max_lock: None,
+            group: None,
             r#async: true,
             filter: RcFilter::default(),
         };
@@ -1080,6 +1129,7 @@ mod tests {
             max_delete_percent: Some(50),
             workdir: None,
             max_lock: None,
+            group: None,
             r#async: true,
             filter: RcFilter::default(),
         };
@@ -1106,6 +1156,7 @@ mod tests {
             max_delete_percent: None,
             workdir: None,
             max_lock: None,
+            group: None,
             r#async: true,
             filter: RcFilter::default(),
         };
