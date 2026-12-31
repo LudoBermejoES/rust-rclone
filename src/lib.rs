@@ -230,7 +230,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_without_a_daemon_fails_and_does_not_panic() {
         let engine = RcloneEngine::new(test_config());
-        assert!(engine.rc().request("rc/noop").send().await.is_err());
+        assert!(engine.rc().list_remotes().await.is_err());
     }
 
     fn test_config() -> EngineConfig {
