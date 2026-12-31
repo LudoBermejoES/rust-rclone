@@ -72,8 +72,7 @@ pub use config::{current_platform_slug, EngineConfig};
 pub use error::{Error, Result};
 pub use state::EngineState;
 
-use std::sync::{Arc, RwLock};
-use tokio::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use tracing::{error, info};
 
 use lifecycle::{DaemonProcess, wait_for_ready};
@@ -86,6 +85,7 @@ use state::SharedState;
 pub struct RcloneEngine {
     config: Arc<RwLock<EngineConfig>>,
     state: SharedState,
+    /// Never held while something is awaited: `rc` takes it from any thread.
     daemon: Arc<Mutex<Option<DaemonProcess>>>,
 }
 
@@ -181,9 +181,7 @@ impl RcloneEngine {
         };
 
         let port = daemon.port;
-        let mut guard = self.daemon.lock().await;
-        *guard = Some(daemon);
-        drop(guard);
+        *self.daemon.lock().unwrap() = Some(daemon);
 
         match wait_for_ready(port, cfg.startup_timeout, &self.state).await {
             Ok(()) => {
@@ -192,7 +190,8 @@ impl RcloneEngine {
             }
             Err(e) => {
                 self.state.set(EngineState::Error { message: e.to_string() });
-                if let Some(d) = self.daemon.lock().await.take() {
+                let daemon = self.daemon.lock().unwrap().take();
+                if let Some(d) = daemon {
                     d.stop().await;
                 }
                 Err(e)
@@ -202,8 +201,8 @@ impl RcloneEngine {
 
     /// Stop the `rclone rcd` daemon. Safe to call even if already stopped.
     pub async fn stop(&self) -> Result<()> {
-        let mut guard = self.daemon.lock().await;
-        if let Some(d) = guard.take() {
+        let daemon = self.daemon.lock().unwrap().take();
+        if let Some(d) = daemon {
             d.stop().await;
         }
         self.state.set(EngineState::Stopped);
@@ -212,29 +211,27 @@ impl RcloneEngine {
 
     /// Returns an `RcClient` pointed at the running daemon.
     ///
-    /// Panics if the daemon is not started (check `is_ready()` first).
+    /// While none runs, every call of the client fails as a refused connection: it can stop at any time, so a check of
+    /// `is_ready()` before is no promise.
     pub fn rc(&self) -> RcClient {
-        let port = match self.bound_port() {
-            Some(p) => p,
-            None => panic!("rclone daemon not started; call start() first"),
-        };
-        RcClient::new(port)
+        RcClient::new(self.bound_port().unwrap_or(0))
     }
 
     /// Returns the loopback port the daemon is bound to, or `None` if not running.
     pub fn bound_port(&self) -> Option<u16> {
-        // We access the daemon synchronously using try_lock to avoid async.
-        // If the lock is held we conservatively return None.
-        self.daemon
-            .try_lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|d| d.port))
+        self.daemon.lock().unwrap().as_ref().map(|d| d.port)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_call_without_a_daemon_fails_and_does_not_panic() {
+        let engine = RcloneEngine::new(test_config());
+        assert!(engine.rc().request("rc/noop").send().await.is_err());
+    }
 
     fn test_config() -> EngineConfig {
         let tmp = tempfile::tempdir().unwrap();
