@@ -11,7 +11,6 @@ use tracing::{debug, info, warn};
 use crate::client::{RcClient, RC_USER};
 use crate::config::EngineConfig;
 use crate::error::{Error, Result};
-use crate::state::{EngineState, SharedState};
 
 /// Acquire an ephemeral free port on loopback by binding momentarily.
 pub fn acquire_free_port() -> Result<u16> {
@@ -245,7 +244,7 @@ fn forward_output(stream: impl AsyncRead + Unpin + Send + 'static) {
     });
 }
 
-fn new_password() -> Result<String> {
+pub(crate) fn new_password() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
     Ok(hex::encode(bytes))
@@ -279,10 +278,13 @@ impl DaemonProcess {
                 &format!("127.0.0.1:{port}"),
                 "--config",
                 &config_path.to_string_lossy(),
+                // Nobody is there to answer: an encrypted config is opened by rc.
+                "--ask-password=false",
             ])
             // Not as arguments: every user of the machine can read those.
             .env("RCLONE_RC_USER", RC_USER)
             .env("RCLONE_RC_PASS", &password)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -346,10 +348,8 @@ impl DaemonProcess {
 }
 
 /// Poll `GET /rc/noop` until the daemon responds or the timeout elapses.
-pub async fn wait_for_ready(rc: &RcClient, timeout: Duration, state: &SharedState) -> Result<()> {
+pub async fn wait_for_ready(rc: &RcClient, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
-
-    state.set(EngineState::Starting);
 
     loop {
         if Instant::now() >= deadline {
@@ -361,10 +361,7 @@ pub async fn wait_for_ready(rc: &RcClient, timeout: Duration, state: &SharedStat
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                state.set(EngineState::Ready);
-                return Ok(());
-            }
+            Ok(resp) if resp.status().is_success() => return Ok(()),
             Ok(resp) => {
                 debug!("rcd not ready yet: HTTP {}", resp.status());
             }

@@ -474,6 +474,26 @@ impl RcClient {
         self.post_json("config/create", &params).await
     }
 
+    /// Password for an encrypted `rclone.conf`; a clear one is encrypted with it
+    /// the next time rclone saves it. rclone accepts a wrong one here and fails
+    /// on the next call.
+    pub(crate) async fn config_unlock(&self, password: &str) -> Result<()> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Req<'a> {
+            config_password: &'a str,
+        }
+        let _: serde_json::Value = self.post_json("config/unlock", &Req { config_password: password }).await?;
+        Ok(())
+    }
+
+    /// A remote that is a folder of this computer.
+    pub(crate) async fn config_create_local(&self, name: &str) -> Result<()> {
+        let params = serde_json::json!({ "name": name, "type": "local", "parameters": {} });
+        let _: serde_json::Value = self.post_json("config/create", &params).await?;
+        Ok(())
+    }
+
     /// Delete a remote by name, removing its stored credentials.
     pub async fn config_delete(&self, name: &str) -> Result<()> {
         #[derive(Serialize)]

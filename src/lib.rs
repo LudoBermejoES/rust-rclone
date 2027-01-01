@@ -62,6 +62,7 @@
 
 mod client;
 mod config;
+mod config_password;
 mod error;
 mod lifecycle;
 mod provision;
@@ -69,9 +70,11 @@ mod state;
 
 pub use client::{strip_ansi, BisyncOutput, ConfigQuestion, DirectoryItem, JobStats, JobStatus, RcClient, SyncConflict};
 pub use config::{current_platform_slug, EngineConfig};
+pub use config_password::ConfigPasswordStore;
 pub use error::{Error, Result};
 pub use state::EngineState;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::{error, info, warn};
 
@@ -87,6 +90,8 @@ pub struct RcloneEngine {
     state: SharedState,
     /// Never held while something is awaited: `rc` takes it from any thread.
     daemon: Arc<Mutex<Option<DaemonProcess>>>,
+    password_store: Arc<RwLock<Option<Arc<dyn ConfigPasswordStore>>>>,
+    config_lost: Arc<AtomicBool>,
 }
 
 impl RcloneEngine {
@@ -95,7 +100,21 @@ impl RcloneEngine {
             config: Arc::new(RwLock::new(config)),
             state: SharedState::new(),
             daemon: Arc::new(Mutex::new(None)),
+            password_store: Arc::default(),
+            config_lost: Arc::default(),
         }
+    }
+
+    /// Keep `rclone.conf` encrypted from the next start, with its password in
+    /// `store`. Without a store the file is in clear text.
+    pub fn set_password_store(&self, store: Arc<dyn ConfigPasswordStore>) {
+        *self.password_store.write().unwrap() = Some(store);
+    }
+
+    /// `true` once after a start that could not decrypt `rclone.conf`: its
+    /// remotes are gone and have to be connected again.
+    pub fn take_config_lost(&self) -> bool {
+        self.config_lost.swap(false, Ordering::SeqCst)
     }
 
     /// Returns the current data directory.
@@ -202,8 +221,13 @@ impl RcloneEngine {
         let rc = daemon.rc();
         *self.daemon.lock().unwrap() = Some(daemon);
 
-        match wait_for_ready(&rc, cfg.startup_timeout, &self.state).await {
+        let started = async {
+            wait_for_ready(&rc, cfg.startup_timeout).await?;
+            self.open_config(&rc, &cfg).await
+        };
+        match started.await {
             Ok(()) => {
+                self.state.set(EngineState::Ready);
                 info!("rclone engine ready on port {port}");
                 Ok(())
             }
@@ -216,6 +240,23 @@ impl RcloneEngine {
                 Err(e)
             }
         }
+    }
+
+    async fn open_config(&self, rc: &RcClient, cfg: &EngineConfig) -> Result<()> {
+        let Some(store) = self.password_store.read().unwrap().clone() else { return Ok(()) };
+        let blocking = |e: tokio::task::JoinError| Error::Io(std::io::Error::other(e));
+        let reader = store.clone();
+        let password = tokio::task::spawn_blocking(move || reader.get()).await.map_err(blocking)??;
+        let create = async move || {
+            let password = lifecycle::new_password()?;
+            let kept = password.clone();
+            tokio::task::spawn_blocking(move || store.set(&kept)).await.map_err(blocking)??;
+            Ok(password)
+        };
+        if config_password::unlock(rc, &cfg.config_path(), password, create).await? {
+            self.config_lost.store(true, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// Stop the `rclone rcd` daemon. Safe to call even if already stopped.
